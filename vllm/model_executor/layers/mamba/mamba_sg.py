@@ -1,5 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Mamba SSM/gate split (fork branch mmp/main of anuragdutt/vllm).
+
+Provenance: Hazem Masarani's design, Nov 30 - Dec 1 2026 (branch hazem/switch-ssm-gate, base upstream 3034c8d38).
+This file is imported live from the mounted checkout inside the mmp-sg container (editable install); Python edits
+here are picked up by `git pull` with no rebuild. Design record: multi_modal_parallelism/docs/hazem_code_map.md.
+"""
 
 from typing import TYPE_CHECKING
 
