@@ -1925,6 +1925,30 @@ def test_scheduler_cache_includes_hybrid_mamba_state_from_ssm_worker():
     assert gate_config.kv_cache_groups[1].layer_names == []
 
 
+def test_jamba_rotated_mamba_groups_reuse_gate_slots():
+    config = VllmConfig(model_config=ModelConfig(max_model_len=16))
+    config.parallel_config.sg_rotate_roles = True
+    attention = new_kv_cache_spec()
+    ssm = new_mamba_spec(num_speculative_blocks=0)
+    assert attention.page_size_bytes == ssm.page_size_bytes
+    specs = [
+        {"attention": attention, **{f"ssm.{i}": ssm for i in range(rank, 6, 2)}}
+        for rank in range(2)
+    ]
+    # The two workers never need storage for the same SSM layer.
+    # One attention slot can share a pool with one SSM slot per worker.
+    configs = get_kv_cache_configs(config, specs, [16 * ssm.page_size_bytes] * 2)
+    for worker, spec in zip(configs, specs, strict=True):
+        assert len(worker.kv_cache_tensors) == 1
+        assert set(worker.kv_cache_tensors[0].shared_by) == set(spec)
+        assert len(worker.kv_cache_groups) == 4
+    scheduler = generate_scheduler_kv_cache_config(configs)
+    assert len(scheduler.kv_cache_groups) == 4
+    assert {name for g in scheduler.kv_cache_groups for name in g.layer_names} == (
+        set(specs[0]) | set(specs[1])
+    )
+
+
 def test_generate_uniform_type_kv_cache_specs():
     # All layers are full attention, can be merged
     kv_cache_specs = {

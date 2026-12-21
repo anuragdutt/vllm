@@ -2048,6 +2048,37 @@ def _project_kv_cache_groups_to_worker(
     return projected_groups
 
 
+def _merge_rotated_mamba_groups(
+    workers: list[list[KVCacheGroupSpec]],
+) -> list[list[KVCacheGroupSpec]]:
+    """Reuse empty slots left by gate layers in hybrid cache groups.
+
+    In Jamba the attention layers still set the width of the memory pool.
+    Combine SSM groups only when they fit that pool on every worker.
+    All workers must make the same merges to preserve block table indices.
+    """
+    widths = [
+        max((len(g.layer_names) for g in groups), default=0) for groups in workers
+    ]
+    merged: list[list[KVCacheGroupSpec]] = [[] for _ in workers]
+    for column in zip(*workers, strict=True):
+        spec = column[0].kv_cache_spec
+        for i, previous in enumerate(merged[0]):
+            if not isinstance(spec, MambaSpec) or previous.kv_cache_spec != spec:
+                continue
+            if all(
+                len(groups[i].layer_names) + len(group.layer_names) <= width
+                for groups, group, width in zip(merged, column, widths, strict=True)
+            ):
+                for groups, group in zip(merged, column, strict=True):
+                    groups[i].layer_names.extend(group.layer_names)
+                break
+        else:
+            for groups, group in zip(merged, column, strict=True):
+                groups.append(group)
+    return merged
+
+
 def get_kv_cache_configs(
     vllm_config: VllmConfig,
     kv_cache_specs: list[dict[str, KVCacheSpec]],
@@ -2112,6 +2143,10 @@ def get_kv_cache_configs(
         _project_kv_cache_groups_to_worker(global_kv_cache_groups, worker_spec)
         for worker_spec in kv_cache_specs
     ]
+    if vllm_config.parallel_config.sg_rotate_roles:
+        projected_groups_per_worker = _merge_rotated_mamba_groups(
+            projected_groups_per_worker
+        )
     # Empty groups preserve indices in the worker config but need no memory.
     memory_groups_per_worker = [
         groups if worker_spec else []

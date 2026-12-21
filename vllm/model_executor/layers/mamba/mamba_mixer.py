@@ -17,10 +17,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.mamba.abstract import MambaBase
-from vllm.model_executor.layers.mamba.mamba_sg import (
-    MambaSGExchange,
-    MambaSGInputProjection,
-)
+from vllm.model_executor.layers.mamba.mamba_sg import MambaSGExchange
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
@@ -115,14 +112,8 @@ class MambaMixer(MambaBase, PluggableLayer):
                 prefix=f"{prefix}.in_proj",
             )
         else:
-            self.in_proj = MambaSGInputProjection(
-                hidden_size,
-                intermediate_size,
-                is_gate=False,
-                bias=use_bias,
-                prefix=f"{prefix}.in_proj",
-                tp_size=tp_size,
-                tp_rank=tp_rank,
+            self.in_proj = sg_exchange.make_in_proj(
+                hidden_size, bias=use_bias, prefix=f"{prefix}.in_proj"
             )
 
         # selective projection used to make dt, B and C input dependent
@@ -234,7 +225,7 @@ class MambaMixer(MambaBase, PluggableLayer):
             x = x.contiguous()
         ssm_params = self.x_proj(x)[0]
         if self.sg_exchange is not None:
-            self.sg_exchange.reduce(ssm_params)
+            ssm_params = self.sg_exchange.reduce(ssm_params)
         time_step, B, C = torch.split(
             ssm_params,
             [self.time_step_rank, self.ssm_state_size, self.ssm_state_size],
@@ -326,7 +317,7 @@ class MambaMixer(MambaBase, PluggableLayer):
             # V1 profile run
             if self.sg_exchange is not None:
                 self.sg_exchange.project(
-                    hidden_states_BC, output, self.out_proj, hidden_states.shape[0]
+                    hidden_states_BC.T, output, self.out_proj, hidden_states.shape[0]
                 )
                 return
             hidden_states_BC = hidden_states_BC.contiguous()
@@ -492,7 +483,7 @@ class MambaMixer(MambaBase, PluggableLayer):
         # 5. Final output projection
         if self.sg_exchange is not None:
             self.sg_exchange.project(
-                scan_outputs_combined, output, self.out_proj, num_actual_tokens
+                scan_outputs_combined.T, output, self.out_proj, num_actual_tokens
             )
             return
         if self.is_lora_enabled:  # Lora kernel requires contiguous tensor.

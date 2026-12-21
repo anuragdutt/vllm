@@ -43,6 +43,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.llama import LlamaMLP as JambaMLP
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from .interfaces import (
@@ -89,6 +90,10 @@ class JambaMoE(nn.Module):
                 prefix=f"{prefix}.router",
             )
 
+        # In FP32 the experts alone exceed the capacity of many TP groups.
+        # Keep the original BF16 weights and expand at the Triton tile load.
+        if getattr(config, "jamba_bf16_expert_storage", False):
+            params_dtype = torch.bfloat16
         self.experts = FusedMoE(
             self.num_total_experts,
             self.top_k,
@@ -329,6 +334,20 @@ class JambaModel(nn.Module):
         quant_config = vllm_config.quant_config
 
         self.config = config
+        self.bf16_expert_storage = getattr(config, "jamba_bf16_expert_storage", False)
+        if self.bf16_expert_storage and (
+            model_config.dtype != torch.float32
+            or quant_config is not None
+            or not current_platform.is_cuda()
+            or vllm_config.kernel_config.moe_backend != "triton"
+            or vllm_config.parallel_config.enable_expert_parallel
+            or vllm_config.lora_config is not None
+        ):
+            raise ValueError(
+                "jamba_bf16_expert_storage requires unquantized FP32 CUDA "
+                "inference with --moe-backend triton, no expert parallelism "
+                "and no LoRA."
+            )
 
         self.vocab_size = config.vocab_size
 
@@ -483,6 +502,14 @@ class JambaModel(nn.Module):
                         continue
                     name = name.replace(weight_name, param_name)
                     param = params_dict[name]
+                    if (
+                        self.bf16_expert_storage
+                        and loaded_weight.dtype != torch.bfloat16
+                    ):
+                        raise ValueError(
+                            "jamba_bf16_expert_storage requires a checkpoint "
+                            f"with BF16 experts, got {loaded_weight.dtype} for {name}."
+                        )
                     weight_loader = param.weight_loader
                     weight_loader(
                         param,

@@ -18,7 +18,9 @@ from vllm.v1.kv_cache_interface import MambaSpec
 from ....utils import multi_gpu_test
 
 
-@pytest.mark.parametrize(("tp_size", "gate_size"), [(8, 2), (3, 1), (3, 2)])
+@pytest.mark.parametrize(
+    ("tp_size", "gate_size"), [(8, 2), (5, 3), (4, 2), (3, 1), (3, 2), (2, 1)]
+)
 def test_mamba_sg_rotation_keeps_shards_aligned(monkeypatch, tp_size, gate_size):
     from vllm import config
 
@@ -37,7 +39,10 @@ def test_mamba_sg_rotation_keeps_shards_aligned(monkeypatch, tp_size, gate_size)
     )
     tp_group = SimpleNamespace(world_size=tp_size, rank_in_group=0, device_group=None)
     monkeypatch.setattr(parallel_state, "_TP", tp_group)
-    monkeypatch.setattr(parallel_state, "_MAMBA_BRANCH_GROUPS", [tp_group] * tp_size)
+    monkeypatch.setattr(
+        parallel_state, "_MAMBA_BRANCH_GROUPS", dict.fromkeys(range(tp_size), tp_group)
+    )
+    monkeypatch.setattr(parallel_state, "_MAMBA_PAIR", tp_group)
 
     ssm_counts = [0] * tp_size
     for layer in range(tp_size):
@@ -51,8 +56,7 @@ def test_mamba_sg_rotation_keeps_shards_aligned(monkeypatch, tp_size, gate_size)
             channels = torch.arange(
                 exchange.tp_rank * width, (exchange.tp_rank + 1) * width
             )
-            packed = channels.roll(exchange.peer_order_shift)
-            for peer_rank, chunk in enumerate(packed.split(exchange.split_sizes)):
+            for peer_rank, chunk in enumerate(channels.split(exchange.split_sizes)):
                 peer = exchanges[peer_rank]
                 assert chunk.numel() == peer.split_sizes[rank]
                 if exchange.is_gate == peer.is_gate:
@@ -64,12 +68,24 @@ def test_mamba_sg_rotation_keeps_shards_aligned(monkeypatch, tp_size, gate_size)
                         (exchange.tp_rank + 1) * width, (peer.tp_rank + 1) * peer_width
                     )
                     assert chunk.tolist() == list(range(lo, hi))
+        # A pipeline stage can end before a whole rotation cycle completes.
+        assert max(ssm_counts) - min(ssm_counts) <= 1
+        if gate_size * 2 == tp_size:
+            for left, right in zip(exchanges[:gate_size], exchanges[gate_size:]):
+                assert left.is_gate != right.is_gate
+                assert left.tp_rank == right.tp_rank
     assert ssm_counts == [tp_size - gate_size] * tp_size
-    if tp_size == 8:
-        assert "".join("G" if x.is_gate else "S" for x in exchanges) == "GSSSSSSG"
 
 
 class MambaCacheLayout:
+    def num_sg_projections(self):
+        from vllm.model_executor.layers.mamba.mamba_sg import SGProjectionMethod
+
+        return sum(
+            isinstance(getattr(layer, "quant_method", None), SGProjectionMethod)
+            for layer in self.get_model().modules()
+        )
+
     def ssm_layer_indices(self):
         return [
             int(name.split(".layers.")[1].split(".")[0])
@@ -181,7 +197,13 @@ def test_jamba_ssm_gate_logits_match_tensor_parallel(
     )
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
-        JambaForCausalLM(config).save_pretrained(tmp_path)
+        model = JambaForCausalLM(config)
+        # Match the expert storage in the public Jamba checkpoint. Inference
+        # still uses FP32 for the baseline and all three split runs.
+        for name, param in model.named_parameters():
+            if ".experts." in name:
+                param.data = param.data.bfloat16()
+        model.save_pretrained(tmp_path)
 
     # The default MoE tile can exceed Ampere shared memory in FP32.
     config_name = get_config_file_name(
@@ -237,12 +259,17 @@ def test_jamba_ssm_gate_logits_match_tensor_parallel(
             worker_extension_cls=f"{__name__}.MambaCacheLayout",
             **kwargs,
         ) as runner:
+            # Each rotated rank runs two mixers and owns one SSM. Keep the
+            # split and ordinary TP on standard kernels unless opted in.
+            custom = kwargs.get("sg_custom_projections", False)
+            expected = 4 if custom else 0
+            assert runner.llm.collective_rpc("num_sg_projections") == [expected] * 4
             if kwargs.get("sg_rotate_roles"):
                 assert runner.llm.collective_rpc("ssm_layer_indices") == [
                     [2],
-                    [],
+                    [2],
                     [0],
-                    [0, 2],
+                    [0],
                 ]
             return runner.llm.generate(prompts, params, use_tqdm=False)
 
@@ -257,3 +284,11 @@ def test_jamba_ssm_gate_logits_match_tensor_parallel(
     assert_matching_logits(baseline, fixed, config.vocab_size)
     assert_matching_logits(baseline, rotated, config.vocab_size)
     assert_matching_logits(fixed, rotated, config.vocab_size)
+    packed = generate(
+        **split_config,
+        sg_rotate_roles=True,
+        sg_custom_projections=True,
+        moe_backend="triton",
+        hf_overrides={"jamba_bf16_expert_storage": True},
+    )
+    assert_matching_logits(baseline, packed, config.vocab_size)

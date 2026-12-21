@@ -33,6 +33,26 @@ skip_unless_cuda_alike = pytest.mark.skipif(
 )
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA SG projections")
+@pytest.mark.parametrize("storage", [torch.float16, torch.bfloat16, torch.float32])
+def test_sg_projection_preserves_fp32_weights_and_output(storage):
+    from vllm.model_executor.layers.mamba.mamba_sg import SGProjectionMethod
+
+    set_random_seed(0)
+    layer = torch.nn.Linear(640, 32, bias=False, device=DEVICE, dtype=torch.float32)
+    original = layer.weight.detach().to(storage).float().clone()
+    layer.weight.data.copy_(original)
+    method = SGProjectionMethod()
+    method.process_weights_after_loading(layer)
+    assert layer.weight.dtype == storage
+    torch.testing.assert_close(layer.weight.float(), original, rtol=0, atol=0)
+    for batch in (1, 2, 4, 7):
+        x = torch.randn(batch, 640, device=DEVICE)
+        result = method.apply(layer, x)
+        expected = F.linear(x.double(), original.double()).float()
+        torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-5)
+
+
 def selective_scan_ref(
     u,
     delta,

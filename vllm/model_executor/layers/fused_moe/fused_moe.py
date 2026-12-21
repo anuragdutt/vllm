@@ -534,6 +534,10 @@ def fused_moe_kernel(
                 else:
                     accumulator += tl.dot(a, b)
         else:
+            # Jamba can keep unquantized BF16 expert weights in their
+            # checkpoint dtype while computing in full FP32.
+            if a.dtype == tl.float32 and b.dtype == tl.bfloat16:
+                b = b.to(tl.float32)
             accumulator += tl.dot(a, b)
         # Advance the ptrs to the next K block.
         a_ptrs += BLOCK_SIZE_K * stride_ak

@@ -475,7 +475,9 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             state_indices_tensor_d = state_indices_tensor_d[
                 :, : 1 + self.num_spec_tokens
             ]
-            state_indices_tensor_p = state_indices_tensor_p[:, 0]
+            # The non-APC selective scan reads a flat array. A padded block
+            # table leaves gaps in its first column. Pack it once per group.
+            state_indices_tensor_p = state_indices_tensor_p[:, 0].contiguous()
 
         # Sometimes even with specdec enabled we get single-token prefill chunks that
         # should be treated as decodes but don't have num_accepted_tokens set.
@@ -667,7 +669,8 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             state_indices_tensor_d = state_indices_tensor_d[
                 :, : 1 + self.num_spec_tokens
             ]
-            state_indices_tensor_p = state_indices_tensor_p[:, 0]
+            # Preserve the same flat layout when reusing prefill metadata.
+            state_indices_tensor_p = state_indices_tensor_p[:, 0].contiguous()
 
         new_metadata = replace(
             metadata,

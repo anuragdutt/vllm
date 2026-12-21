@@ -16,7 +16,11 @@ from types import SimpleNamespace
 
 import torch
 
-from tests.v1.attention.utils import MockMambaBuilder
+from tests.v1.attention.utils import (
+    BatchSpec,
+    MockMambaBuilder,
+    create_common_attn_metadata,
+)
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backends.mamba_attn import BaseMambaAttentionMetadata
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -68,6 +72,29 @@ def test_mamba_single_token_prompt_runs_as_prefill():
     assert metadata.num_decodes == 2
     assert metadata.num_prefills == 1
     assert metadata.has_initial_states_p.tolist() == [False]
+
+
+def test_mamba_prefill_indices_skip_block_table_padding():
+    """The non-APC selective scan reads one consecutive index per prompt."""
+    config = _make_vllm_config(64, 2, block_size=64)
+    config.cache_config.mamba_cache_mode = "none"
+    spec = MambaSpec(block_size=64, shapes=((1,), (1,)), dtypes=(torch.float32,))
+    device = torch.device("cpu")
+    builder = MockMambaBuilder(spec, ["layer0"], config, device)
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[3, 29], query_lens=[3, 29]), 64, device
+    ).replace(
+        is_prefilling=torch.tensor([True, True]),
+        block_table_tensor=torch.tensor([[1, 0], [3, 0]], dtype=torch.int32),
+    )
+    first = builder.build(0, common)
+    updated = builder.update_block_table(
+        first, torch.tensor([[5, 0], [7, 0]], dtype=torch.int32), common.slot_mapping
+    )
+    for metadata, expected in ((first, [1, 3]), (updated, [5, 7])):
+        indices = metadata.state_indices_tensor_p
+        assert indices is not None and indices.is_contiguous()
+        assert indices.tolist() == expected
 
 
 def test_update_block_table_copies_block_idx_to_persistent_buffers():
