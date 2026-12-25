@@ -176,6 +176,17 @@ def _write_nemotron_fixture(tmp_path):
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
         NemotronHForCausalLM(config).save_pretrained(tmp_path)
+    # transformers writes `backbone.embedding.weight`; the public checkpoints
+    # (and vLLM's name mapper) use `backbone.embeddings.weight`.
+    from safetensors.torch import load_file, save_file
+
+    for shard in tmp_path.glob("*.safetensors"):
+        tensors = load_file(shard)
+        renamed = {
+            k.replace("backbone.embedding.", "backbone.embeddings."): v
+            for k, v in tensors.items()
+        }
+        save_file(renamed, shard, metadata={"format": "pt"})
     return config
 
 
