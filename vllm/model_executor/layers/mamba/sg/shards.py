@@ -44,11 +44,12 @@ class ShardMap:
 class RowWindow:
     """Row range of a packed checkpoint tensor that one role loads.
 
-    Applied before the stock loader runs. 2-D weights and 1-D biases with
-    ``packed_total`` rows are narrowed to ``[offset, offset + length)``;
-    block-quantised scales (``packed_total / block`` rows) are narrowed by the
-    same window in blocks; everything else (scalar scales, tensors that were
-    already narrowed) passes through unchanged.
+    Applied before the stock loader runs. Tensors with ``packed_total`` rows
+    (2-D weights, 1-D biases) are narrowed to ``[offset, offset + length)``;
+    everything else (scalar scales, already-narrowed tensors, chunks that the
+    merged loader hands back) passes through unchanged. Block-quantised scale
+    tensors are not windowed (FP8 packed in_proj checkpoints are not supported
+    by the split yet).
     """
 
     offset: int
@@ -58,17 +59,8 @@ class RowWindow:
     def narrow(self, loaded_weight: torch.Tensor) -> torch.Tensor:
         if loaded_weight.dim() == 0:
             return loaded_weight
-        rows = loaded_weight.shape[0]
-        if rows == self.packed_total:
+        if loaded_weight.shape[0] == self.packed_total:
             return loaded_weight.narrow(0, self.offset, self.length)
-        if 2 <= rows < self.length and self.packed_total % rows == 0:
-            block = self.packed_total // rows
-            if self.offset % block or self.length % block:
-                raise ValueError(
-                    f"Row window ({self.offset}, {self.length}) is not aligned "
-                    f"to the block size {block} of a {rows}-row scale tensor."
-                )
-            return loaded_weight.narrow(0, self.offset // block, self.length // block)
         return loaded_weight
 
 

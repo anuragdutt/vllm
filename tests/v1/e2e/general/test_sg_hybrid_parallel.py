@@ -53,16 +53,11 @@ def test_row_window_narrowing_rules():
     assert torch.equal(ssm.narrow(weight), weight[i:])
     bias = torch.arange(packed, dtype=torch.float32)
     assert torch.equal(ssm.narrow(bias), bias[i:])
-    # block-quantised scales: packed / block rows, windowed in blocks
-    block = 8
-    scales = torch.arange(packed // block, dtype=torch.float32).view(-1, 1)
-    assert torch.equal(gate.narrow(scales), scales[: i // block])
-    assert torch.equal(ssm.narrow(scales), scales[i // block :])
-    # pass-through: scalar scale, already-narrowed tensor
+    # pass-through: scalar scale, already-narrowed tensor, a chunk the merged
+    # loader hands back (the dt chunk has nh rows, which divides packed)
     assert gate.narrow(torch.tensor(0.5)).item() == 0.5
     assert torch.equal(gate.narrow(weight[:i]), weight[:i])
-    with pytest.raises(ValueError):
-        RowWindow(offset=3, length=i, packed_total=packed).narrow(scales)
+    assert torch.equal(ssm.narrow(weight[:nh]), weight[:nh])
 
 
 def _fake_parallel_state(monkeypatch, tp_size, gate_size, rotate=True):

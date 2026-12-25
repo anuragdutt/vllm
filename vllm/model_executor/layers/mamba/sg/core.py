@@ -62,9 +62,12 @@ class SGMergedColumnParallelLinear(MergedColumnParallelLinear):
     ):
         object.__setattr__(self, "_sg_row_window", row_window)
         object.__setattr__(self, "_sg_shard_remap", dict(shard_remap or {}))
+        object.__setattr__(self, "_sg_loading", False)
         super().__init__(*args, **kwargs)
 
     def _sg_adjust(self, loaded_weight: torch.Tensor, loaded_shard_id):
+        if self._sg_loading:  # nested call from the merged loader's own chunking
+            return loaded_weight, loaded_shard_id
         if self._sg_row_window is not None:
             loaded_weight = self._sg_row_window.narrow(loaded_weight)
         if isinstance(loaded_shard_id, int) and loaded_shard_id in self._sg_shard_remap:
@@ -73,11 +76,21 @@ class SGMergedColumnParallelLinear(MergedColumnParallelLinear):
 
     def weight_loader(self, param, loaded_weight, loaded_shard_id=None):
         loaded_weight, loaded_shard_id = self._sg_adjust(loaded_weight, loaded_shard_id)
-        return super().weight_loader(param, loaded_weight, loaded_shard_id)
+        nested = self._sg_loading
+        self._sg_loading = True
+        try:
+            return super().weight_loader(param, loaded_weight, loaded_shard_id)
+        finally:
+            self._sg_loading = nested
 
     def weight_loader_v2(self, param, loaded_weight, loaded_shard_id=None):
         loaded_weight, loaded_shard_id = self._sg_adjust(loaded_weight, loaded_shard_id)
-        return super().weight_loader_v2(param, loaded_weight, loaded_shard_id)
+        nested = self._sg_loading
+        self._sg_loading = True
+        try:
+            return super().weight_loader_v2(param, loaded_weight, loaded_shard_id)
+        finally:
+            self._sg_loading = nested
 
     def load_weights(self, weights):
         def adjusted():
