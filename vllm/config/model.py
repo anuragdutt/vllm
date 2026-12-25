@@ -1226,8 +1226,12 @@ class ModelConfig:
             if family is None or self.model_impl == "transformers":
                 raise ValueError(
                     "Mamba SSM-gate parallelism requires a native Mamba-1 or "
-                    "Jamba causal language model, or a Mamba-2 hybrid "
-                    "(NemotronHForCausalLM)."
+                    "Jamba causal language model, a Mamba-2 hybrid "
+                    "(NemotronHForCausalLM) or a Qwen3.5 gated-delta-net hybrid."
+                )
+            if parallel_config.sg_custom_projections and family.name != "mamba1":
+                raise ValueError(
+                    "--sg-custom-projections is only available for Mamba-1 models."
                 )
             gate_size = parallel_config.tensor_parallel_gate_size
             ssm_size = parallel_config.tensor_parallel_ssm_size

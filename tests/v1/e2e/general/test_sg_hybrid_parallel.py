@@ -35,6 +35,11 @@ def test_shard_map_admission_tables():
     assert [r for r in range(1, 17) if four_groups.admits(r)] == [1, 2, 4]
     gdn = ShardMap(total=32 * 128, unit=128, bundle=2)  # Qwen3.5: 32 v-heads, 16 k-heads
     assert [r for r in range(1, 17) if gdn.admits(r)] == [1, 2, 4, 8, 16]
+    qwen = sg_family_for(SimpleNamespace(architectures=["Qwen3_5MoeForConditionalGeneration"]))
+    assert qwen is not None and qwen.name == "gdn" and qwen.equal_roles
+    qcfg = SimpleNamespace(linear_num_value_heads=32, linear_value_head_dim=128, linear_num_key_heads=16,
+                           layer_types=["linear_attention"] * 3 + ["full_attention"])
+    assert qwen.shard_map(qcfg) == gdn and qwen.mixer_layers(qcfg) == [0, 1, 2]
     assert nano.width(2) == 2048 and nano.slice(2, 1) == slice(2048, 4096)
 
 
@@ -283,3 +288,151 @@ def test_nemotron_h_ssm_gate_logits_match_tp2(vllm_runner, tmp_path, monkeypatch
 @multi_gpu_test(num_gpus=4)
 def test_nemotron_h_ssm_gate_logits_match_tp4(vllm_runner, tmp_path, monkeypatch):
     _run_nemotron_parity(vllm_runner, tmp_path, monkeypatch, tp_size=4)
+
+
+# ------------------------------------------------------------------ GDN (Qwen3.5)
+
+
+def _write_qwen35_fixture(tmp_path):
+    """Text-only Qwen3.5-MoE (3 GDN layers + 1 attention layer), saved by transformers."""
+    from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
+
+    config = Qwen3_5MoeTextConfig(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        layer_types=["linear_attention", "linear_attention", "full_attention", "linear_attention"],
+        linear_num_key_heads=4,
+        linear_num_value_heads=8,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        tie_word_embeddings=False,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        Qwen3_5MoeForCausalLM(config).save_pretrained(tmp_path)
+    return config
+
+
+def _write_fp16_moe_configs(tmp_path, num_experts, moe_intermediate_size, monkeypatch):
+    from vllm.model_executor.layers.fused_moe.fused_moe import get_config_file_name
+
+    tile = {
+        "BLOCK_SIZE_M": 16,
+        "BLOCK_SIZE_N": 32,
+        "BLOCK_SIZE_K": 32,
+        "GROUP_SIZE_M": 1,
+        "SPLIT_K": 1,
+        "num_warps": 4,
+        "num_stages": 2,
+    }
+    for tp in (1, 2, 4):
+        name = get_config_file_name(num_experts, moe_intermediate_size // tp, None)
+        (tmp_path / name).write_text(json.dumps({"1": tile, "2": tile, "4": tile}))
+    monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tmp_path))
+
+
+def _logit_metrics(reference, result, vocab_size):
+    """Per generated position: RMSE and max-abs over the vocabulary, top-1 agreement."""
+    rmse, maxabs, agree, total = [], [], 0, 0
+    for ref_out, res_out in zip(reference, result, strict=True):
+        ref_out, res_out = ref_out.outputs[0], res_out.outputs[0]
+        for expected, actual in zip(ref_out.logprobs, res_out.logprobs, strict=True):
+            e = torch.tensor([expected[t].logprob for t in range(vocab_size)], dtype=torch.float32)
+            a = torch.tensor([actual[t].logprob for t in range(vocab_size)], dtype=torch.float32)
+            delta = a - e
+            rmse.append(delta.square().mean().sqrt().item())
+            maxabs.append(delta.abs().max().item())
+            agree += int(e.argmax() == a.argmax())
+            total += 1
+    return max(rmse), max(maxabs), agree, total
+
+
+def _run_qwen35_parity(vllm_runner, tmp_path, monkeypatch, tp_size):
+    """fp16 logits of stock TP vs the split, calibrated against the TP-vs-TP noise.
+
+    The FLA chunk kernel refuses fp32, so this family cannot use the 1e-4 fp32
+    criterion of the Nemotron test; the thresholds follow the design document
+    (3x the TP-vs-TP noise plus a floor) and the raw numbers are printed.
+    """
+    config = _write_qwen35_fixture(tmp_path)
+    _write_fp16_moe_configs(tmp_path, config.num_experts, config.moe_intermediate_size, monkeypatch)
+    role = tp_size // 2
+    prompts = [
+        {"prompt_token_ids": [1, 23, 41]},
+        {"prompt_token_ids": [1, 37] * 24},
+    ]
+    params = SamplingParams(
+        temperature=0.0, logprobs=-1, max_tokens=4, ignore_eos=True, detokenize=False
+    )
+
+    def generate(expected_ssm_layers=None, max_num_batched_tokens=32, **kwargs):
+        with vllm_runner(
+            str(tmp_path),
+            skip_tokenizer_init=True,
+            logprobs_mode="raw_logits",
+            max_logprobs=-1,
+            dtype="float16",
+            tensor_parallel_size=tp_size,
+            distributed_executor_backend="mp",
+            enforce_eager=True,
+            async_scheduling=False,
+            enable_prefix_caching=False,
+            enable_chunked_prefill=True,
+            max_model_len=64,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_seqs=2,
+            gpu_memory_utilization=0.2,
+            worker_extension_cls=(
+                "tests.v1.e2e.general.test_mamba_sg_parallel.MambaCacheLayout"
+            ),
+            **kwargs,
+        ) as runner:
+            if expected_ssm_layers is not None:
+                assert runner.llm.collective_rpc("ssm_layer_indices") == expected_ssm_layers
+            return runner.llm.generate(prompts, params, use_tqdm=False)
+
+    baseline = generate()
+    baseline_b = generate(max_num_batched_tokens=16)  # same TP, other chunking: noise floor
+    split = dict(enable_sg_parallel=True, tensor_parallel_gate_size=role, tensor_parallel_ssm_size=role)
+    fixed = generate(
+        expected_ssm_layers=[[] for _ in range(role)] + [[0, 1, 3] for _ in range(role)], **split
+    )
+    rotated = generate(
+        expected_ssm_layers=[[1] for _ in range(role)] + [[0, 3] for _ in range(role)],
+        sg_rotate_roles=True,
+        **split,
+    )
+    noise_rmse, noise_max, _, _ = _logit_metrics(baseline, baseline_b, config.vocab_size)
+    report = {"tp_vs_tp": (noise_rmse, noise_max)}
+    for name, outputs in (("fixed", fixed), ("rotated", rotated)):
+        rmse, maxabs, agree, total = _logit_metrics(baseline, outputs, config.vocab_size)
+        report[name] = (rmse, maxabs, f"top1 {agree}/{total}")
+        assert rmse <= 3 * noise_rmse + 2e-3, (name, report)
+        assert maxabs <= 3 * noise_max + 2e-2, (name, report)
+        assert agree >= total - 1, (name, report)
+    rmse_fr, _, _, _ = _logit_metrics(fixed, rotated, config.vocab_size)
+    report["fixed_vs_rotated"] = rmse_fr
+    assert rmse_fr <= noise_rmse + 1e-3, report
+    print("qwen3.5 split parity (fp16):", report)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@multi_gpu_test(num_gpus=2)
+def test_qwen35_gdn_ssm_gate_logits_match_tp2(vllm_runner, tmp_path, monkeypatch):
+    _run_qwen35_parity(vllm_runner, tmp_path, monkeypatch, tp_size=2)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@multi_gpu_test(num_gpus=4)
+def test_qwen35_gdn_ssm_gate_logits_match_tp4(vllm_runner, tmp_path, monkeypatch):
+    _run_qwen35_parity(vllm_runner, tmp_path, monkeypatch, tp_size=4)

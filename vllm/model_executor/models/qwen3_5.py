@@ -41,6 +41,13 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
+from vllm.model_executor.layers.mamba.sg.core import SGExchange
+from vllm.model_executor.layers.mamba.sg.gdn import (
+    QwenGDNAttentionSG,
+    QwenGDNGate,
+    make_gdn_mixer,
+)
+from vllm.model_executor.layers.mamba.sg.registry import sg_family_for
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -115,6 +122,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         vllm_config: VllmConfig,
         layer_type: str,
         prefix: str = "",
+        sg_exchange: SGExchange | None = None,
     ) -> None:
         super(Qwen3NextDecoderLayer, self).__init__()
 
@@ -134,13 +142,18 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         )
 
         if self.layer_type == "linear_attention":
-            self.linear_attn = QwenGatedDeltaNetAttention(
+            self.linear_attn = make_gdn_mixer(
                 config=config,
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
                 reduce_results=not self.use_attn_reduce_scatter_for_moe,
+                sg_exchange=sg_exchange,
             )
+            # Under the SSM/gate split the mixer output is already complete on
+            # every rank (role-group SUM), so the sequence-parallel MoE path
+            # must chunk it instead of reduce-scattering TP partials.
+            self.sg_replicated_mixer_output = sg_exchange is not None
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3NextAttention(
                 config,
@@ -239,11 +252,33 @@ class Qwen3_5Model(Qwen3NextModel):
             config.hidden_size,
         )
 
+        # SSM/gate split: every GDN layer gets an exchange whose role rotation
+        # follows its position among the GDN layers.
+        sg_family = (
+            sg_family_for(vllm_config.model_config)
+            if parallel_config.enable_sg_parallel
+            else None
+        )
+        sg_shard_map = sg_family.shard_map(config) if sg_family is not None else None
+        sg_mixer_index = (
+            {layer: k for k, layer in enumerate(sg_family.mixer_layers(config))}
+            if sg_family is not None
+            else {}
+        )
+
         def get_layer(prefix: str):
+            layer_idx = extract_layer_index(prefix)
+            layer_type = config.layer_types[layer_idx]
+            sg_exchange = None
+            if sg_family is not None and layer_type == "linear_attention":
+                sg_exchange = SGExchange.for_mixer(
+                    parallel_config, sg_shard_map, sg_mixer_index[layer_idx]
+                )
             return Qwen3_5DecoderLayer(
                 vllm_config,
-                layer_type=config.layer_types[extract_layer_index(prefix)],
+                layer_type=layer_type,
                 prefix=prefix,
+                sg_exchange=sg_exchange,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -274,7 +309,36 @@ class Qwen3_5Model(Qwen3NextModel):
                 orig_to_new_substr={"mlp.shared_expert.": f"mlp.experts.{num_routed}."}
             )
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=mapper)
+        return loader.load_weights(self._filter_sg_weights(weights), mapper=mapper)
+
+    def _filter_sg_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        """Drop the recurrence tensors on gate ranks and the z projection on
+        SSM ranks of the SSM/gate split (names before the stacked mapper)."""
+        gate_layers = {
+            f"layers.{idx}"
+            for idx, layer in enumerate(self.layers)
+            if isinstance(getattr(layer, "linear_attn", None), QwenGDNGate)
+        }
+        ssm_layers = {
+            f"layers.{idx}"
+            for idx, layer in enumerate(self.layers)
+            if isinstance(getattr(layer, "linear_attn", None), QwenGDNAttentionSG)
+        }
+        if not gate_layers and not ssm_layers:
+            return weights
+        gate_keep = ("in_proj_z.", "out_proj.")
+
+        def filtered():
+            for name, weight in weights:
+                layer_name, separator, rest = name.partition(".linear_attn.")
+                if separator:
+                    if layer_name in gate_layers and not rest.startswith(gate_keep):
+                        continue
+                    if layer_name in ssm_layers and rest.startswith("in_proj_z."):
+                        continue
+                yield name, weight
+
+        return filtered()
 
 
 class Qwen3_5ForCausalLMBase(
@@ -535,7 +599,11 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
     ) -> tuple[tuple[int, int], tuple[int, int]]:
         parallel_config = vllm_config.parallel_config
         hf_config = vllm_config.model_config.hf_text_config
-        tp_size = parallel_config.tensor_parallel_size
+        # Under the SSM/gate split the state lives on the SSM role shards.
+        tp_size = (
+            parallel_config.tensor_parallel_ssm_size
+            or parallel_config.tensor_parallel_size
+        )
         num_spec = (
             vllm_config.speculative_config.num_speculative_tokens
             if vllm_config.speculative_config

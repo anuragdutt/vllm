@@ -54,6 +54,7 @@ from vllm.model_executor.layers.quantization.inc import INCConfig
 from vllm.model_executor.model_loader.weight_utils import (
     sharded_weight_loader,
 )
+from vllm.model_executor.layers.mamba.sg.shards import role_sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.qwen3_next import Qwen3NextConfig
@@ -438,8 +439,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         prefix: str = "",
         gqa_interleaved_layout=False,
         reduce_results: bool = True,
+        tp_size: int | None = None,
+        tp_rank: int | None = None,
     ) -> None:
-        super().__init__(config, vllm_config, prefix)
+        super().__init__(config, vllm_config, prefix, tp_size=tp_size, tp_rank=tp_rank)
 
         self.num_k_heads = config.linear_num_key_heads
         self.num_v_heads = config.linear_num_value_heads
@@ -470,6 +473,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             output_size=self.conv_dim,
             bias=False,
             prefix=f"{prefix}.conv1d",
+            tp_size=self.tp_size,
+            tp_rank=self.tp_rank,
         )
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
 
@@ -524,8 +529,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         )
 
-        set_weight_attrs(self.A_log, {"weight_loader": sharded_weight_loader(0)})
-        set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
+        head_loader = role_sharded_weight_loader(0, self.tp_rank)
+        set_weight_attrs(self.A_log, {"weight_loader": head_loader})
+        set_weight_attrs(self.dt_bias, {"weight_loader": head_loader})
 
         output_gate_type = getattr(config, "output_gate_type", "silu")
         if output_gate_type == "swish":
@@ -543,15 +549,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             device=current_platform.current_device(),
         )
 
-        self.out_proj = RowParallelLinear(
-            self.value_dim,
-            self.hidden_size,
-            bias=False,
-            input_is_parallel=True,
-            reduce_results=reduce_results,
-            quant_config=self.quant_config,
-            prefix=f"{prefix}.out_proj",
-        )
+        self.out_proj = self._make_out_proj(reduce_results, prefix)
 
         self.chunk_gated_delta_rule = ChunkGatedDeltaRule()
         self.gdn_prefill_backend = self.chunk_gated_delta_rule.gdn_prefill_backend
@@ -564,6 +562,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
+
+    def _make_out_proj(self, reduce_results: bool, prefix: str) -> RowParallelLinear:
+        # Overridden by the SSM/gate split (sg/gdn.py); stock at defaults.
+        return RowParallelLinear(
+            self.value_dim,
+            self.hidden_size,
+            bias=False,
+            input_is_parallel=True,
+            reduce_results=reduce_results,
+            quant_config=self.quant_config,
+            prefix=f"{prefix}.out_proj",
+            tp_size=self.tp_size,
+            tp_rank=self.tp_rank,
+        )
 
     def create_qkvz_proj(
         self,
@@ -589,6 +601,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             bias=False,
             quant_config=quant_config,
             prefix=prefix,
+            tp_size=self.tp_size,
+            tp_rank=self.tp_rank,
         )
 
     def create_ba_proj(
@@ -606,13 +620,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         output_sizes = (
             [num_v_heads * 2] if self.gqa_interleaved_layout else [num_v_heads] * 2
         )
+        disable_tp = self.maybe_disable_tp(quant_config)
         return MergedColumnParallelLinear(
             input_size=hidden_size,
             output_sizes=output_sizes,
             bias=False,
             quant_config=quant_config,
             prefix=prefix,
-            disable_tp=self.maybe_disable_tp(quant_config),
+            disable_tp=disable_tp,
+            tp_size=None if disable_tp else self.tp_size,
+            tp_rank=None if disable_tp else self.tp_rank,
         )
 
     def maybe_disable_tp(self, quant_config: QuantizationConfig | None) -> bool:

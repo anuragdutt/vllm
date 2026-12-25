@@ -533,12 +533,19 @@ class Qwen3NextDecoderLayer(nn.Module):
                 )
 
         if self.use_attn_reduce_scatter_for_moe:
-            tp_world_size = get_tensor_model_parallel_world_size()
-            # small trick using minus, eg. -17 % 8 = 7
-            sp_pad = (-hidden_states.shape[0]) % tp_world_size
-            # pad if not divisible by world size
-            hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, sp_pad))
-            hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
+            if getattr(self, "sg_replicated_mixer_output", False):
+                # SSM/gate split: the mixer output is complete on every rank,
+                # so take this rank's sequence chunk (pads like the scatter).
+                hidden_states = sequence_parallel_chunk(hidden_states)
+            else:
+                tp_world_size = get_tensor_model_parallel_world_size()
+                # small trick using minus, eg. -17 % 8 = 7
+                sp_pad = (-hidden_states.shape[0]) % tp_world_size
+                # pad if not divisible by world size
+                hidden_states = torch.nn.functional.pad(
+                    hidden_states, (0, 0, 0, sp_pad)
+                )
+                hidden_states = tensor_model_parallel_reduce_scatter(hidden_states, 0)
             if not input_is_sequence_parallel:
                 residual = sequence_parallel_chunk(residual)
 

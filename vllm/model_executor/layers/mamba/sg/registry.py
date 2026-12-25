@@ -78,6 +78,36 @@ def _nemotron_admit_message(cfg: Any, role: int) -> str:
     )
 
 
+def _gdn_shard_map(cfg: Any) -> ShardMap:
+    return ShardMap(
+        total=cfg.linear_num_value_heads * cfg.linear_value_head_dim,
+        unit=cfg.linear_value_head_dim,
+        bundle=cfg.linear_num_value_heads // cfg.linear_num_key_heads,
+    )
+
+
+def _gdn_mixer_layers(cfg: Any) -> list[int]:
+    return [i for i, t in enumerate(cfg.layer_types) if t == "linear_attention"]
+
+
+def _gdn_checks(cfg: Any, parallel_config: Any) -> None:
+    if "linear_attention" not in cfg.layer_types:
+        raise ValueError("SG parallelism needs at least one gated-delta-net layer.")
+    if cfg.linear_num_value_heads % cfg.linear_num_key_heads:
+        raise ValueError("linear_num_value_heads must be a multiple of linear_num_key_heads.")
+    gate = getattr(cfg, "output_gate_type", "silu")
+    if gate not in ("silu", "swish", "sigmoid"):
+        raise ValueError(f"unsupported GDN output gate {gate!r} for SG parallelism.")
+
+
+def _gdn_admit_message(cfg: Any, role: int) -> str:
+    return (
+        f"Qwen3.5 SG parallelism requires linear_num_value_heads "
+        f"({cfg.linear_num_value_heads}) and linear_num_key_heads "
+        f"({cfg.linear_num_key_heads}) divisible by the role size ({role})."
+    )
+
+
 FAMILIES: tuple[SGFamily, ...] = (
     SGFamily(
         name="mamba1",
@@ -98,6 +128,21 @@ FAMILIES: tuple[SGFamily, ...] = (
         mixer_layers=_nemotron_mixer_layers,
         extra_checks=_nemotron_checks,
         admit_message=_nemotron_admit_message,
+    ),
+    SGFamily(
+        name="gdn",
+        architectures=(
+            "Qwen3_5MoeForConditionalGeneration",
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3_5MoeForCausalLM",
+            "Qwen3_5ForCausalLM",
+        ),
+        backend="GDN_ATTN",
+        equal_roles=True,
+        shard_map=_gdn_shard_map,
+        mixer_layers=_gdn_mixer_layers,
+        extra_checks=_gdn_checks,
+        admit_message=_gdn_admit_message,
     ),
 )
 
