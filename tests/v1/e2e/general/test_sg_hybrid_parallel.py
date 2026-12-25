@@ -418,7 +418,16 @@ def _run_qwen35_parity(vllm_runner, tmp_path, monkeypatch, tp_size):
     rmse_fr, _, _, _ = _logit_metrics(fixed, rotated, config.vocab_size)
     report["fixed_vs_rotated"] = rmse_fr
     assert rmse_fr <= noise_rmse + 1e-3, report
-    print("qwen3.5 split parity (fp16):", report)
+    # the test body runs in a forked child, so also leave the numbers on disk
+    import os
+    import sys
+
+    line = f"qwen3.5 split parity (fp16, tp{tp_size}): {report}"
+    print(line, file=sys.stderr, flush=True)
+    report_path = os.environ.get("SG_PARITY_REPORT")
+    if report_path:
+        with open(report_path, "a") as f:
+            f.write(line + "\n")
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
