@@ -389,8 +389,8 @@ class Qwen3_5HybridStateMixin:
 class Qwen3_5ForCausalLMBase(
     nn.Module,
     HasInnerState,
+    Qwen3_5HybridStateMixin,  # before IsHybrid: the protocol's placeholders return None
     IsHybrid,
-    Qwen3_5HybridStateMixin,
     SupportsEagle3,
     SupportsLoRA,
     SupportsPP,
@@ -507,7 +507,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class Qwen3_5ForConditionalGeneration(
-    Qwen3VLForConditionalGeneration, IsHybrid, Qwen3_5HybridStateMixin
+    Qwen3VLForConditionalGeneration, Qwen3_5HybridStateMixin, IsHybrid
 ):
     # Qwen3.5 does not support multimodal pruning (EVS).
     supports_multimodal_pruning = False
