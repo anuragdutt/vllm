@@ -28,12 +28,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.mamba.mamba_sg import MambaSGExchange
-from vllm.model_executor.layers.mamba.sg.shards import (
-    RowWindow,
-    ShardMap,
-    apply_row_window,
-    apply_shard_remap,
-)
+from vllm.model_executor.layers.mamba.sg.shards import RowWindow, ShardMap
 from vllm.utils.torch_utils import (
     LayerNameType,
     _encode_layer_name,
@@ -44,6 +39,59 @@ from vllm.utils.torch_utils import (
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig
     from vllm.model_executor.layers.quantization import QuantizationConfig
+
+
+class SGMergedColumnParallelLinear(MergedColumnParallelLinear):
+    """Merged column projection whose checkpoint tensors are first narrowed to a
+    row window (packed ``in_proj`` tensors) and/or whose stacked shard ids are
+    remapped (``in_proj_z`` arrives as shard 3 of ``in_proj_qkvz``).
+
+    All three loader entry points are covered: the per-parameter
+    ``weight_loader`` / ``weight_loader_v2`` (model-level ``load_weights`` that
+    index ``params_dict``) and the layer's own ``load_weights`` (used by
+    ``AutoWeightsLoader``), which validates the shard id before it reaches the
+    parameter loaders.
+    """
+
+    def __init__(
+        self,
+        *args,
+        row_window: RowWindow | None = None,
+        shard_remap: dict[int, int] | None = None,
+        **kwargs,
+    ):
+        object.__setattr__(self, "_sg_row_window", row_window)
+        object.__setattr__(self, "_sg_shard_remap", dict(shard_remap or {}))
+        super().__init__(*args, **kwargs)
+
+    def _sg_adjust(self, loaded_weight: torch.Tensor, loaded_shard_id):
+        if self._sg_row_window is not None:
+            loaded_weight = self._sg_row_window.narrow(loaded_weight)
+        if isinstance(loaded_shard_id, int) and loaded_shard_id in self._sg_shard_remap:
+            loaded_shard_id = self._sg_shard_remap[loaded_shard_id]
+        return loaded_weight, loaded_shard_id
+
+    def weight_loader(self, param, loaded_weight, loaded_shard_id=None):
+        loaded_weight, loaded_shard_id = self._sg_adjust(loaded_weight, loaded_shard_id)
+        return super().weight_loader(param, loaded_weight, loaded_shard_id)
+
+    def weight_loader_v2(self, param, loaded_weight, loaded_shard_id=None):
+        loaded_weight, loaded_shard_id = self._sg_adjust(loaded_weight, loaded_shard_id)
+        return super().weight_loader_v2(param, loaded_weight, loaded_shard_id)
+
+    def load_weights(self, weights):
+        def adjusted():
+            for name, loaded_weight in weights:
+                shard_id = getattr(loaded_weight, "shard_id", None)
+                new_weight, new_shard_id = self._sg_adjust(loaded_weight, shard_id)
+                if new_shard_id is not None and (
+                    new_weight is not loaded_weight or new_shard_id != shard_id
+                ):
+                    new_weight = new_weight.view_as(new_weight)  # own object for the attribute
+                    new_weight.shard_id = new_shard_id
+                yield name, new_weight
+
+        return super().load_weights(adjusted())
 
 
 class SGExchange(MambaSGExchange):
@@ -141,7 +189,7 @@ class SGExchange(MambaSGExchange):
         row_window: RowWindow | None = None,
         shard_remap: dict[int, int] | None = None,
     ) -> MergedColumnParallelLinear:
-        proj = MergedColumnParallelLinear(
+        return SGMergedColumnParallelLinear(
             input_size,
             output_sizes,
             bias=bias,
@@ -149,12 +197,9 @@ class SGExchange(MambaSGExchange):
             prefix=prefix,
             tp_size=self.tp_size,
             tp_rank=self.tp_rank,
+            row_window=row_window,
+            shard_remap=shard_remap,
         )
-        if row_window is not None:
-            apply_row_window(proj, row_window)
-        if shard_remap:
-            apply_shard_remap(proj, shard_remap)
-        return proj
 
     def make_row_proj(
         self,

@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -71,46 +70,6 @@ class RowWindow:
                 )
             return loaded_weight.narrow(0, self.offset // block, self.length // block)
         return loaded_weight
-
-
-def _rebind_param_loaders(layer: torch.nn.Module, wrap: Callable) -> None:
-    """Replace every parameter's ``weight_loader`` attribute with ``wrap(old)``.
-
-    The model loader calls ``param.weight_loader(...)``, a bound method that
-    the layer attached at parameter creation, so wrapping the layer method
-    alone would not take effect.
-    """
-    for param in layer.parameters(recurse=False):
-        loader = getattr(param, "weight_loader", None)
-        if loader is not None:
-            param.weight_loader = wrap(loader)
-
-
-def apply_row_window(layer: torch.nn.Module, window: RowWindow) -> None:
-    def wrap(loader):
-        def wrapped(param, loaded_weight, *args, **kwargs):
-            return loader(param, window.narrow(loaded_weight), *args, **kwargs)
-
-        return wrapped
-
-    _rebind_param_loaders(layer, wrap)
-
-
-def apply_shard_remap(layer: torch.nn.Module, remap: dict[int, int]) -> None:
-    """Translate checkpoint shard ids (e.g. ``in_proj_z`` = shard 3 of the
-    stacked ``in_proj_qkvz``) into the layer's own shard ids before loading."""
-
-    def wrap(loader):
-        def wrapped(param, loaded_weight, loaded_shard_id=None, *args, **kwargs):
-            if isinstance(loaded_shard_id, int) and loaded_shard_id in remap:
-                loaded_shard_id = remap[loaded_shard_id]
-            if loaded_shard_id is None:
-                return loader(param, loaded_weight, *args, **kwargs)
-            return loader(param, loaded_weight, loaded_shard_id, *args, **kwargs)
-
-        return wrapped
-
-    _rebind_param_loaders(layer, wrap)
 
 
 def role_sharded_weight_loader(shard_axis: int, tp_rank: int) -> LoaderFunction:
