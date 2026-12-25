@@ -48,6 +48,12 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+from vllm.model_executor.layers.mamba.sg.core import SGExchange
+from vllm.model_executor.layers.mamba.sg.mamba2 import (
+    MambaMixer2Gate,
+    make_mamba2_mixer,
+)
+from vllm.model_executor.layers.mamba.sg.registry import sg_family_for
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -371,10 +377,12 @@ class NemotronHMambaDecoderLayer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         parallel_config: ParallelConfig | None = None,
         prefix: str = "",
+        sg_exchange: SGExchange | None = None,
     ) -> None:
         super().__init__()
         self.config = config
-        self.mixer = MambaMixer2(
+        self.mixer = make_mamba2_mixer(
+            sg_exchange=sg_exchange,
             hidden_size=config.hidden_size,
             ssm_state_size=config.ssm_state_size,
             conv_kernel_size=config.conv_kernel,
@@ -577,6 +585,18 @@ class NemotronHModel(nn.Module, EagleModelMixin):
 
         layer_types = decoder_layer_types or ALL_DECODER_LAYER_TYPES
 
+        # SSM/gate split: every Mamba-2 layer gets an exchange whose role
+        # rotation follows its position among the Mamba layers.
+        sg_family = (
+            sg_family_for(model_config) if parallel_config.enable_sg_parallel else None
+        )
+        sg_shard_map = sg_family.shard_map(config) if sg_family is not None else None
+        sg_mixer_index = (
+            {layer: k for k, layer in enumerate(sg_family.mixer_layers(config))}
+            if sg_family is not None
+            else {}
+        )
+
         def get_layer(prefix: str):
             layer_idx = int(prefix.rsplit(".", 1)[1])
             layer_type = config.hybrid_override_pattern[layer_idx]
@@ -585,6 +605,11 @@ class NemotronHModel(nn.Module, EagleModelMixin):
                     f"Unsupported layer type {layer_type!r} at layer {layer_idx}"
                 )
             layer_class = layer_types[layer_type]
+            extra = {}
+            if sg_family is not None and layer_type == "M":
+                extra["sg_exchange"] = SGExchange.for_mixer(
+                    parallel_config, sg_shard_map, sg_mixer_index[layer_idx]
+                )
             return layer_class(
                 config=config,
                 layer_idx=layer_idx,
@@ -593,6 +618,7 @@ class NemotronHModel(nn.Module, EagleModelMixin):
                 quant_config=quant_config,
                 parallel_config=parallel_config,
                 prefix=prefix,
+                **extra,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
@@ -709,8 +735,23 @@ class NemotronHModel(nn.Module, EagleModelMixin):
         expert_params_mapping = self.get_expert_mapping()
 
         params_dict = dict(self.named_parameters())
+        # Gate ranks of the SSM/gate split hold only in_proj (z), norm and
+        # out_proj of their Mamba layers; the recurrence tensors never exist.
+        gate_layers = {
+            f"layers.{idx}"
+            for idx, layer in enumerate(self.layers)
+            if isinstance(getattr(layer, "mixer", None), MambaMixer2Gate)
+        }
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
+            if gate_layers:
+                layer_name, separator, mixer_param = name.partition(".mixer.")
+                if (
+                    separator
+                    and layer_name in gate_layers
+                    and not mixer_param.startswith(("in_proj.", "out_proj.", "norm."))
+                ):
+                    continue
             if "scale" in name or "zero_point" in name:
                 # Remapping the name of FP8 kv-scale.
                 name = maybe_remap_kv_scale_name(name, params_dict)
@@ -860,7 +901,9 @@ class NemotronHForCausalLM(
 
         return MambaStateShapeCalculator.mamba2_state_shape(
             intermediate_size=intermediate_size,
-            tp_world_size=parallel_config.tensor_parallel_size,
+            # Under the SSM/gate split the state lives on the SSM role shards.
+            tp_world_size=parallel_config.tensor_parallel_ssm_size
+            or parallel_config.tensor_parallel_size,
             n_groups=hf_config.n_groups,
             num_heads=hf_config.mamba_num_heads,
             head_dim=hf_config.mamba_head_dim,

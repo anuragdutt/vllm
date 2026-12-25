@@ -32,6 +32,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_update,
 )
 from vllm.model_executor.layers.mamba.ops.layernorm_gated import rms_norm_gated
+from vllm.model_executor.layers.mamba.sg.shards import role_sharded_weight_loader
 from vllm.model_executor.layers.mamba.ops.ssd_combined import (
     mamba_chunk_scan_combined_varlen,
 )
@@ -262,6 +263,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        tp_size: int | None = None,
+        tp_rank: int | None = None,
     ):
         super().__init__()
 
@@ -279,8 +282,13 @@ class MambaMixer2(MambaBase, PluggableLayer):
         #   may be replicated to follow the head shard.
         # - NOTE: currently for the world size DOES NOT divide groups
         #   case, we only support the case when n_groups == 1
-        self.tp_size = get_tensor_model_parallel_world_size()
-        tp_rank = get_tensor_model_parallel_rank()
+        # tp_size / tp_rank default to the tensor-parallel group; the SSM/gate
+        # split passes the role group instead (sg/mamba2.py).
+        self.tp_size = (
+            tp_size if tp_size is not None else get_tensor_model_parallel_world_size()
+        )
+        tp_rank = tp_rank if tp_rank is not None else get_tensor_model_parallel_rank()
+        self.tp_rank = tp_rank
 
         assert num_heads % self.tp_size == 0, (
             "Tensor parallel world size must divide num heads."
@@ -323,20 +331,12 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 bias=use_conv_bias,
                 quant_config=None,
                 prefix=f"{prefix}.conv1d",
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
             )
 
-            self.in_proj = MergedColumnParallelLinear(
-                input_size=hidden_size,
-                output_sizes=[
-                    intermediate_size,
-                    intermediate_size,
-                    self.groups_ssm_state_size,
-                    self.groups_ssm_state_size,
-                    self.num_heads,
-                ],
-                bias=use_bias,
-                quant_config=quant_config,
-                prefix=f"{prefix}.in_proj",
+            self.in_proj = self._make_in_proj(
+                hidden_size, intermediate_size, use_bias, quant_config, prefix
             )
         else:
             # This is the n_groups == 1 case,
@@ -348,6 +348,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 bias=use_conv_bias,
                 quant_config=None,
                 prefix=f"{prefix}.conv1d",
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
             )
 
             self.in_proj = ColumnParallelLinear(
@@ -356,6 +358,8 @@ class MambaMixer2(MambaBase, PluggableLayer):
                 bias=use_bias,
                 quant_config=quant_config,
                 prefix=f"{prefix}.in_proj",
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
             )
 
             # - because in_proj is a concatenation of 3 weights, we
@@ -456,24 +460,20 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.dt_bias = nn.Parameter(torch.ones(num_heads // self.tp_size))
         self.use_rms_norm = use_rms_norm
 
-        set_weight_attrs(self.D, {"weight_loader": sharded_weight_loader(0)})
+        head_loader = role_sharded_weight_loader(0, self.tp_rank)
+        set_weight_attrs(self.D, {"weight_loader": head_loader})
         a_weight_loader = composed_weight_loader(
-            sharded_weight_loader(0), lambda x: -torch.exp(x.float())
+            head_loader, lambda x: -torch.exp(x.float())
         )
         set_weight_attrs(self.A, {"weight_loader": a_weight_loader})
-        set_weight_attrs(self.dt_bias, {"weight_loader": sharded_weight_loader(0)})
+        set_weight_attrs(self.dt_bias, {"weight_loader": head_loader})
 
-        self.out_proj = RowParallelLinear(
-            intermediate_size,
-            hidden_size,
-            bias=use_bias,
-            input_is_parallel=True,
-            quant_config=quant_config,
-            prefix=f"{prefix}.out_proj",
+        self.out_proj = self._make_out_proj(
+            hidden_size, intermediate_size, use_bias, quant_config, prefix
         )
 
-        self.norm = Mixer2RMSNormGated(
-            intermediate_size, n_groups, self.use_rms_norm, eps=rms_norm_eps
+        self.norm = self._make_norm(
+            intermediate_size, n_groups, self.use_rms_norm, rms_norm_eps
         )
 
         self._ssd_kernels_warmed_up = False
@@ -513,6 +513,9 @@ class MambaMixer2(MambaBase, PluggableLayer):
         self.tped_intermediate_size = self.intermediate_size // self.tp_size
         self.tped_conv_size = self.conv_dim // self.tp_size
         self.tped_dt_size = self.num_heads // self.tp_size
+        # Offset of the op input inside projected_states: stock packs z first;
+        # the SSM role of the split (sg/mamba2.py) carries no z chunk.
+        self.z_offset = self.tped_intermediate_size
 
         self.split_hidden_states_B_C_fn = lambda hidden_states_B_C: torch.split(
             hidden_states_B_C,
@@ -526,6 +529,44 @@ class MambaMixer2(MambaBase, PluggableLayer):
 
         # Check if running on Blackwell (SM100+) for kernel tuning
         self.is_blackwell = current_platform.is_device_capability_family(100)
+
+    # The three factories below are what the SSM/gate split overrides
+    # (sg/mamba2.py); at defaults they build exactly the stock layers.
+    def _make_in_proj(
+        self, hidden_size, intermediate_size, use_bias, quant_config, prefix
+    ):
+        return MergedColumnParallelLinear(
+            input_size=hidden_size,
+            output_sizes=[
+                intermediate_size,
+                intermediate_size,
+                self.groups_ssm_state_size,
+                self.groups_ssm_state_size,
+                self.num_heads,
+            ],
+            bias=use_bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.in_proj",
+            tp_size=self.tp_size,
+            tp_rank=self.tp_rank,
+        )
+
+    def _make_out_proj(
+        self, hidden_size, intermediate_size, use_bias, quant_config, prefix
+    ):
+        return RowParallelLinear(
+            intermediate_size,
+            hidden_size,
+            bias=use_bias,
+            input_is_parallel=True,
+            quant_config=quant_config,
+            prefix=f"{prefix}.out_proj",
+            tp_size=self.tp_size,
+            tp_rank=self.tp_rank,
+        )
+
+    def _make_norm(self, intermediate_size, n_groups, use_rms_norm, eps):
+        return Mixer2RMSNormGated(intermediate_size, n_groups, use_rms_norm, eps=eps)
 
     def forward(
         self,
@@ -672,7 +713,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
         output: torch.Tensor,
     ):
         hidden_states_B_C, dt = torch.split(
-            projected_states[..., self.tped_intermediate_size :],
+            projected_states[..., self.z_offset :],
             [self.tped_conv_size, self.tped_dt_size],
             dim=-1,
         )
@@ -1057,7 +1098,7 @@ class MambaMixer2(MambaBase, PluggableLayer):
     def get_state_shape(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         return MambaStateShapeCalculator.mamba2_state_shape(
             intermediate_size=self.intermediate_size,
-            tp_world_size=get_tensor_model_parallel_world_size(),
+            tp_world_size=self.tp_size,
             n_groups=self.n_groups,
             num_heads=self.num_heads,
             head_dim=self.head_dim,

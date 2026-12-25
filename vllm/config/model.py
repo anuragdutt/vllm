@@ -1220,33 +1220,31 @@ class ModelConfig:
         parallel_config: ParallelConfig,
     ) -> None:
         if parallel_config.enable_sg_parallel:
-            architecture = self.architectures[0]
-            if (
-                architecture
-                not in (
-                    "MambaForCausalLM",
-                    "FalconMambaForCausalLM",
-                    "JambaForCausalLM",
-                )
-                or self.model_impl == "transformers"
-            ):
+            from vllm.model_executor.layers.mamba.sg.registry import sg_family_for
+
+            family = sg_family_for(self)
+            if family is None or self.model_impl == "transformers":
                 raise ValueError(
                     "Mamba SSM-gate parallelism requires a native Mamba-1 or "
-                    "Jamba causal language model."
+                    "Jamba causal language model, or a Mamba-2 hybrid "
+                    "(NemotronHForCausalLM)."
                 )
-            intermediate_size = (
-                self.hf_config.mamba_expand * self.hf_config.hidden_size
-                if architecture == "JambaForCausalLM"
-                else self.hf_config.intermediate_size
-            )
             gate_size = parallel_config.tensor_parallel_gate_size
             ssm_size = parallel_config.tensor_parallel_ssm_size
             assert gate_size is not None and ssm_size is not None
-            if intermediate_size % gate_size or intermediate_size % ssm_size:
-                raise ValueError(
-                    "Mamba's intermediate size must be divisible by both "
-                    "the SSM and gate tensor-parallel sizes."
-                )
+            text_config = self.hf_text_config
+            shard_map = family.shard_map(text_config)
+            if family.equal_roles:
+                if gate_size != ssm_size:
+                    raise ValueError(
+                        f"SG parallelism for {family.name} mixers requires equal "
+                        f"role sizes (1+1, 2+2, 4+4); got {ssm_size}+{gate_size}."
+                    )
+                if not shard_map.admits(gate_size):
+                    raise ValueError(family.admit_message(text_config, gate_size))
+            elif shard_map.total % gate_size or shard_map.total % ssm_size:
+                raise ValueError(family.admit_message(text_config, gate_size))
+            family.extra_checks(text_config, parallel_config)
 
         total_num_attention_heads = self.model_arch_config.total_num_attention_heads
         tensor_parallel_size = parallel_config.tensor_parallel_size
