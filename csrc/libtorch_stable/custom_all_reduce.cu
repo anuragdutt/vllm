@@ -69,8 +69,11 @@ bool _is_weak_contiguous(torch::stable::Tensor& t) {
  */
 void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
                 torch::stable::Tensor& out, fptr_t _reg_buffer,
-                int64_t reg_buffer_sz_bytes) {
+                int64_t reg_buffer_sz_bytes, int64_t reduce_op) {
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
+  STD_TORCH_CHECK(reduce_op == 0 || reduce_op == 1,
+                  "custom allreduce supports reduce_op 0 (SUM) and 1 (PRODUCT)");
+  const auto op = static_cast<vllm::ReductionOp>(reduce_op);
   const torch::stable::accelerator::DeviceGuard device_guard(
       inp.get_device_index());
   const cudaStream_t stream = get_current_cuda_stream(inp.get_device_index());
@@ -90,22 +93,22 @@ void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
   }
   switch (out.scalar_type()) {
     case torch::headeronly::ScalarType::Float: {
-      fa->allreduce<float>(stream, reinterpret_cast<float*>(reg_buffer),
+      fa->allreduce_op<float>(stream, reinterpret_cast<float*>(reg_buffer),
                            reinterpret_cast<float*>(out.mutable_data_ptr()),
-                           out.numel());
+                           out.numel(), op);
       break;
     }
     case torch::headeronly::ScalarType::Half: {
-      fa->allreduce<half>(stream, reinterpret_cast<half*>(reg_buffer),
+      fa->allreduce_op<half>(stream, reinterpret_cast<half*>(reg_buffer),
                           reinterpret_cast<half*>(out.mutable_data_ptr()),
-                          out.numel());
+                          out.numel(), op);
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
     case torch::headeronly::ScalarType::BFloat16: {
-      fa->allreduce<nv_bfloat16>(
+      fa->allreduce_op<nv_bfloat16>(
           stream, reinterpret_cast<nv_bfloat16*>(reg_buffer),
-          reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()), out.numel());
+          reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()), out.numel(), op);
       break;
     }
 #endif

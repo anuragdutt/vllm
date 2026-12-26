@@ -30,7 +30,7 @@ import pickle
 import weakref
 from collections import namedtuple
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing import shared_memory
@@ -1389,6 +1389,15 @@ def get_mamba_pair_group() -> GroupCoordinator:
     return _MAMBA_PAIR
 
 
+def get_sg_parallel_groups() -> list[GroupCoordinator]:
+    """Pair and role groups of the SSM/gate split (empty when it is off)."""
+    groups: list[GroupCoordinator] = []
+    if _MAMBA_PAIR is not None:
+        groups.append(_MAMBA_PAIR)
+    groups.extend(_MAMBA_BRANCH_GROUPS.values())
+    return groups
+
+
 def mamba_branch_ranks(
     ranks: list[int], gate_size: int, rotation: int
 ) -> tuple[list[int], list[int]]:
@@ -1478,7 +1487,13 @@ def graph_capture(
     context = graph_capture_context or GraphCaptureContext(
         torch.cuda.Stream(device=device)
     )
-    with get_tp_group().graph_capture(context), get_pp_group().graph_capture(context):
+    with ExitStack() as stack:
+        stack.enter_context(get_tp_group().graph_capture(context))
+        stack.enter_context(get_pp_group().graph_capture(context))
+        # The SSM/gate split's pair and role groups register the graph
+        # buffers of their custom all-reduce like the TP group does.
+        for group in get_sg_parallel_groups():
+            stack.enter_context(group.graph_capture(context))
         yield context
 
 

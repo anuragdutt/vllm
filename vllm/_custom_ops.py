@@ -2884,14 +2884,48 @@ def init_custom_ar(
     )
 
 
+# Reduction codes of the custom all-reduce kernel (csrc/custom_all_reduce.cuh).
+REDUCE_OP_SUM = 0
+REDUCE_OP_PRODUCT = 1
+_CUSTOM_AR_HAS_REDUCE_OP: bool | None = None
+
+
+def custom_ar_supports_reduce_op() -> bool:
+    """Whether the compiled custom all-reduce takes the reduction-op argument
+    (PRODUCT for the SSM/gate split's pair join). Older binaries only do SUM."""
+    global _CUSTOM_AR_HAS_REDUCE_OP
+    if _CUSTOM_AR_HAS_REDUCE_OP is None:
+        try:
+            schema = torch.ops._C_custom_ar.all_reduce.default._schema
+            _CUSTOM_AR_HAS_REDUCE_OP = any(
+                arg.name == "reduce_op" for arg in schema.arguments
+            )
+        except Exception:
+            _CUSTOM_AR_HAS_REDUCE_OP = False
+    return _CUSTOM_AR_HAS_REDUCE_OP
+
+
 def all_reduce(
     fa: int,
     inp: torch.Tensor,
     out: torch.Tensor,
     reg_buffer: int,
     reg_buffer_sz_bytes: int,
+    reduce_op: int = REDUCE_OP_SUM,
 ) -> None:
-    torch.ops._C_custom_ar.all_reduce(fa, inp, out, reg_buffer, reg_buffer_sz_bytes)
+    if not custom_ar_supports_reduce_op():
+        if reduce_op != REDUCE_OP_SUM:
+            raise RuntimeError(
+                "this build's custom all-reduce only implements SUM; rebuild the "
+                "kernels for PRODUCT"
+            )
+        torch.ops._C_custom_ar.all_reduce(
+            fa, inp, out, reg_buffer, reg_buffer_sz_bytes
+        )
+        return
+    torch.ops._C_custom_ar.all_reduce(
+        fa, inp, out, reg_buffer, reg_buffer_sz_bytes, reduce_op
+    )
 
 
 def dispose(fa: int) -> None:

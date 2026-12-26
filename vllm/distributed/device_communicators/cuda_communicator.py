@@ -26,6 +26,16 @@ from .base_device_communicator import DeviceCommunicatorBase
 logger = init_logger(__name__)
 
 
+# Process groups of the SSM/gate split (see parallel_state): their members are
+# tensor-parallel ranks of one node, so they may use the IPC custom all-reduce
+# exactly like the TP group.
+SG_PARALLEL_GROUP_NAMES = ("mamba_pair", "mamba_branch")
+
+
+def is_sg_parallel_group(unique_name: str) -> bool:
+    return unique_name.split(":", 1)[0] in SG_PARALLEL_GROUP_NAMES
+
+
 class CudaCommunicator(DeviceCommunicatorBase):
     def __init__(
         self,
@@ -45,8 +55,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             global_ranks,
             global_world_size,
         )
-        if "tp" not in unique_name:
-            # custom allreduce or torch symm mem can be used only by tp
+        is_tp = "tp" in unique_name
+        if not is_tp and not is_sg_parallel_group(unique_name):
+            # custom allreduce or torch symm mem can be used only by tp (and
+            # by the SSM/gate split's pair and role groups, handled below)
             use_custom_allreduce = False
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
@@ -54,11 +66,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
+            # The split's pair (PRODUCT join) and role (SUM) groups consist of
+            # tensor-parallel ranks of one node, so the IPC custom all-reduce
+            # applies to them too; the other TP-only backends stay TP-only.
             use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
-            use_torch_symm_mem = envs.VLLM_ALLREDUCE_USE_SYMM_MEM
-            use_flashinfer_allreduce = envs.VLLM_ALLREDUCE_USE_FLASHINFER
-            use_aiter_allreduce = use_custom_allreduce and bool(
-                rocm_aiter_ops.is_custom_all_reduce_enabled()
+            use_torch_symm_mem = is_tp and envs.VLLM_ALLREDUCE_USE_SYMM_MEM
+            use_flashinfer_allreduce = is_tp and envs.VLLM_ALLREDUCE_USE_FLASHINFER
+            use_aiter_allreduce = (
+                is_tp
+                and use_custom_allreduce
+                and bool(rocm_aiter_ops.is_custom_all_reduce_enabled())
             )
 
         self.use_custom_allreduce = use_custom_allreduce
@@ -269,6 +286,33 @@ class CudaCommunicator(DeviceCommunicatorBase):
             "[" + ", ".join(f"'{b}'" for b in all_potential_ar_backends) + "]",
             scope="global",
         )
+
+    def all_reduce_with_op(
+        self,
+        input_: torch.Tensor,
+        op: torch.distributed.ReduceOp,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """All-reduce with SUM or PRODUCT for the SSM/gate split: the custom
+        IPC kernel when it is enabled for this group, the op is supported and
+        the tensor qualifies (graph-capturable), PyNCCL otherwise. The result
+        lands in ``out`` when given."""
+        ca_comm = self.ca_comm
+        if ca_comm is not None and not ca_comm.disabled:
+            code = ca_comm.reduce_op_code(op)
+            if code is not None and ca_comm.should_custom_ar(input_):
+                result = ca_comm.custom_all_reduce(input_, reduce_op=code, out=out)
+                assert result is not None
+                return result
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is not None and not pynccl_comm.disabled:
+            return pynccl_comm.all_reduce(input_, op=op, out_tensor=out)
+        result = input_.clone()
+        torch.distributed.all_reduce(result, op=op, group=self.device_group)
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
 
     def all_reduce(self, input_):
         # since currently we perform copy input -> symm_input -> out-of-place AR

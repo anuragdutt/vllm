@@ -105,6 +105,14 @@ DINLINE half& assign_add(half& a, half b) {
 }
 DINLINE float& assign_add(float& a, float b) { return a += b; }
 
+// scalar multiply functions (PRODUCT reduction: the SSM/gate split joins the
+// scan output y and silu(z), held by the two ranks of a pair)
+DINLINE half& assign_mul(half& a, half b) {
+  a = __hmul(a, b);
+  return a;
+}
+DINLINE float& assign_mul(float& a, float b) { return a *= b; }
+
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
 DINLINE float upcast_s(nv_bfloat16 val) { return __bfloat162float(val); }
 template <>
@@ -113,6 +121,10 @@ DINLINE nv_bfloat16 downcast_s(float val) {
 }
 DINLINE nv_bfloat16& assign_add(nv_bfloat16& a, nv_bfloat16 b) {
   a = __hadd(a, b);
+  return a;
+}
+DINLINE nv_bfloat16& assign_mul(nv_bfloat16& a, nv_bfloat16 b) {
+  a = __hmul(a, b);
   return a;
 }
 #endif
@@ -125,6 +137,19 @@ DINLINE array_t<T, N>& packed_assign_add(array_t<T, N>& a, array_t<T, N> b) {
   }
   return a;
 }
+
+template <typename T, int N>
+DINLINE array_t<T, N>& packed_assign_mul(array_t<T, N>& a, array_t<T, N> b) {
+#pragma unroll
+  for (int i = 0; i < N; i++) {
+    assign_mul(a.data[i], b.data[i]);
+  }
+  return a;
+}
+
+// Reduction applied across the ranks of the group. The codes match
+// vllm._custom_ops.REDUCE_OP_SUM / REDUCE_OP_PRODUCT.
+enum class ReductionOp : int { SUM = 0, PRODUCT = 1 };
 
 template <typename T, int N>
 DINLINE array_t<float, N> upcast(array_t<T, N> val) {
@@ -285,17 +310,22 @@ DINLINE void barrier_at_end(const RankSignals& sg, Signal* self_sg, int rank) {
 
 #endif
 
-template <typename P, int ngpus, typename A>
+template <typename P, int ngpus, typename A,
+          ReductionOp op = ReductionOp::SUM>
 DINLINE P packed_reduce(const P* ptrs[], int idx) {
   A tmp = upcast(ptrs[0][idx]);
 #pragma unroll
   for (int i = 1; i < ngpus; i++) {
-    packed_assign_add(tmp, upcast(ptrs[i][idx]));
+    if constexpr (op == ReductionOp::PRODUCT) {
+      packed_assign_mul(tmp, upcast(ptrs[i][idx]));
+    } else {
+      packed_assign_add(tmp, upcast(ptrs[i][idx]));
+    }
   }
   return downcast<P>(tmp);
 }
 
-template <typename T, int ngpus>
+template <typename T, int ngpus, ReductionOp op = ReductionOp::SUM>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_1stage(RankData* _dp, RankSignals sg, Signal* self_sg,
                                T* __restrict__ result, int rank, int size) {
@@ -308,7 +338,8 @@ __global__ void __launch_bounds__(512, 1)
   // do the actual reduction
   for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size;
        idx += gridDim.x * blockDim.x) {
-    ((P*)result)[idx] = packed_reduce<P, ngpus, A>((const P**)&dp.ptrs[0], idx);
+    ((P*)result)[idx] =
+        packed_reduce<P, ngpus, A, op>((const P**)&dp.ptrs[0], idx);
   }
   barrier_at_end<ngpus, true>(sg, self_sg, rank);
 }
@@ -318,7 +349,7 @@ DINLINE P* get_tmp_buf(Signal* sg) {
   return (P*)(((Signal*)sg) + 1);
 }
 
-template <typename T, int ngpus>
+template <typename T, int ngpus, ReductionOp op = ReductionOp::SUM>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_2stage(RankData* _dp, RankSignals sg, Signal* self_sg,
                                T* __restrict__ result, int rank, int size) {
@@ -343,7 +374,7 @@ __global__ void __launch_bounds__(512, 1)
 
   // stage 1: reduce scatter
   for (int idx = start + tid; idx < end; idx += stride) {
-    tmp_out[idx - start] = packed_reduce<P, ngpus, A>(ptrs, idx);
+    tmp_out[idx - start] = packed_reduce<P, ngpus, A, op>(ptrs, idx);
   }
   barrier_at_end<ngpus>(sg, self_sg, rank);
 
@@ -524,7 +555,7 @@ class CustomAllreduce {
    * only take a small amount of SMs. Not quite sure the underlying reason,
    * but my guess is that too many SMs will cause contention on NVLink bus.
    */
-  template <typename T>
+  template <typename T, ReductionOp op = ReductionOp::SUM>
   void allreduce(cudaStream_t stream, T* input, T* output, int size,
                  int threads = 512, int block_limit = defaultBlockLimit) {
     auto d = packed_t<T>::P::size;
@@ -576,9 +607,9 @@ class CustomAllreduce {
       }
     }
 
-#define KL(ngpus, name)                                                       \
-  name<T, ngpus><<<blocks, threads, 0, stream>>>(ptrs, sg_, self_sg_, output, \
-                                                 rank_, size);
+#define KL(ngpus, name)                                                    \
+  name<T, ngpus, op><<<blocks, threads, 0, stream>>>(ptrs, sg_, self_sg_, \
+                                                      output, rank_, size);
 #define REDUCE_CASE(ngpus)                              \
   case ngpus: {                                         \
     if (force_1stage) {                                 \
@@ -614,6 +645,30 @@ class CustomAllreduce {
     }
 #undef REDUCE_CASE
 #undef KL
+  }
+
+  /**
+   * allreduce<T>() with the reduction chosen at run time (SUM or PRODUCT);
+   * same contract otherwise.
+   */
+  template <typename T>
+  void allreduce_op(cudaStream_t stream, T* input, T* output, int size,
+                    ReductionOp op, int threads = 512,
+                    int block_limit = defaultBlockLimit) {
+    switch (op) {
+      case ReductionOp::SUM:
+        allreduce<T, ReductionOp::SUM>(stream, input, output, size, threads,
+                                       block_limit);
+        break;
+      case ReductionOp::PRODUCT:
+        allreduce<T, ReductionOp::PRODUCT>(stream, input, output, size,
+                                           threads, block_limit);
+        break;
+      default:
+        throw std::runtime_error(
+            "custom allreduce: unsupported reduction op " +
+            std::to_string(static_cast<int>(op)));
+    }
   }
 
   ~CustomAllreduce() {

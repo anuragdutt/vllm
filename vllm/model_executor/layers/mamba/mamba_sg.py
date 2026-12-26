@@ -135,8 +135,12 @@ class MambaSGExchange:
         op: torch.distributed.ReduceOp = torch.distributed.ReduceOp.SUM,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # Use the current CUDA stream and write the final sum directly to
-        # vLLM's output buffer when the group has a PyNCCL communicator.
+        # CUDA: the communicator uses the IPC custom all-reduce (SUM and
+        # PRODUCT, graph-capturable) when it is enabled for this group and
+        # PyNCCL otherwise; both write straight into vLLM's output buffer.
+        reduce_with_op = getattr(group.device_communicator, "all_reduce_with_op", None)
+        if reduce_with_op is not None:
+            return reduce_with_op(value, op, out)
         comm = getattr(group.device_communicator, "pynccl_comm", None)
         if comm is not None and not comm.disabled:
             return comm.all_reduce(value, out_tensor=out, op=op)

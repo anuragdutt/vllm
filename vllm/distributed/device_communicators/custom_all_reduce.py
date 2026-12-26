@@ -242,10 +242,25 @@ class CustomAllreduce:
             return inp_size < self.max_size
         return False
 
+    @staticmethod
+    def reduce_op_code(op: dist.ReduceOp) -> int | None:
+        """Kernel code for a torch ReduceOp; None when the kernel cannot do it."""
+        if op == dist.ReduceOp.SUM:
+            return ops.REDUCE_OP_SUM
+        if op == dist.ReduceOp.PRODUCT and ops.custom_ar_supports_reduce_op():
+            return ops.REDUCE_OP_PRODUCT
+        return None
+
     def all_reduce(
-        self, inp: torch.Tensor, *, out: torch.Tensor = None, registered: bool = False
+        self,
+        inp: torch.Tensor,
+        *,
+        out: torch.Tensor = None,
+        registered: bool = False,
+        reduce_op: int = ops.REDUCE_OP_SUM,
     ):
-        """Performs an out-of-place all reduce.
+        """Performs an out-of-place all reduce (SUM, or PRODUCT with
+        ``reduce_op=ops.REDUCE_OP_PRODUCT``).
 
         If registered is True, this assumes inp's pointer is already
         IPC-registered. Otherwise, inp is first copied into a pre-registered
@@ -254,30 +269,48 @@ class CustomAllreduce:
         if out is None:
             out = torch.empty_like(inp)
         if registered:
-            ops.all_reduce(self._ptr, inp, out, 0, 0)
+            ops.all_reduce(self._ptr, inp, out, 0, 0, reduce_op)
         else:
             ops.all_reduce(
-                self._ptr, inp, out, self.buffer_ptrs[self.rank], self.max_size
+                self._ptr,
+                inp,
+                out,
+                self.buffer_ptrs[self.rank],
+                self.max_size,
+                reduce_op,
             )
         return out
 
-    def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor | None:
-        """The main allreduce API that provides support for cuda graph."""
+    def custom_all_reduce(
+        self,
+        input: torch.Tensor,
+        *,
+        reduce_op: int = ops.REDUCE_OP_SUM,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """The main allreduce API that provides support for cuda graph.
+
+        ``out`` receives the result when given (the SSM/gate split writes the
+        role sum straight into the mixer's output buffer)."""
         # When custom allreduce is disabled, this will be None.
         if self.disabled or not self.should_custom_ar(input):
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
-                return self.all_reduce(input, registered=True)
+                return self.all_reduce(
+                    input, out=out, registered=True, reduce_op=reduce_op
+                )
             else:
                 # If warm up, mimic the allocation pattern since custom
                 # allreduce is out-of-place.
-                return torch.empty_like(input)
+                return out if out is not None else torch.empty_like(input)
         else:
             # Note: outside of cuda graph context, custom allreduce incurs a
             # cost of cudaMemcpy, which should be small (<=1% of overall
             # latency) compared to the performance gain of using custom kernels
-            return self.all_reduce(input, registered=False)
+            return self.all_reduce(
+                input, out=out, registered=False, reduce_op=reduce_op
+            )
 
     def close(self):
         if not self.disabled and self._ptr:
